@@ -523,6 +523,59 @@ static void ggml_compute_forward_dup_from_q(
     }
 }
 
+static void ggml_compute_forward_dup_from_f8_e4m3(
+        const ggml_compute_params * params,
+              ggml_tensor * dst) {
+
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(src0->type)->to_float;
+
+    const size_t qk = ggml_blck_size(src0->type);
+    const int64_t nr = ggml_nelements(dst) / qk;
+
+    // destination must be contiguous in the first dimension
+    GGML_ASSERT(nb10 == ggml_type_size(dst->type));
+    GGML_ASSERT(ggml_is_contiguous(dst));
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int dr = (nr + nth - 1)/nth;
+
+    // row range for this thread
+    const int ir0 = dr*ith;
+    const int ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i03 = ir/(ne00 * ne01 * ne02);
+        const int64_t i02 = (ir - i03*ne00*ne01*ne02) / (ne00*ne01);
+        const int64_t i01 = (ir - i03*ne00*ne01*ne02 - i02*ne01*ne00) / ne00;
+        const int64_t i00 = ir - i03*ne00*ne01*ne02 - i02*ne01*ne00 - i01*ne00;
+        const int64_t x_offset = (i00/qk)*nb00 + i01*nb01 + i02*nb02 + i03*nb03;
+
+        const int64_t i13 = ir/(ne10 * ne11 * ne12);
+        const int64_t i12 = (ir - i13*ne10*ne11*ne12) / (ne10*ne11);
+        const int64_t i11 = (ir - i13*ne10*ne11*ne12 - i12*ne10*ne11) / ne10;
+        const int64_t i10 = ir - i13*ne10*ne11*ne12 - i12*ne10*ne11 - i11*ne10;
+        const int64_t dst_offset = i10*nb10 + i11*nb11 + i12*nb12 + i13*nb13;
+
+        float value;
+        dequantize_row_q((const void *) ((char *) src0->data + x_offset), &value, qk);
+
+        char * d = (char *) dst->data + dst_offset;
+        switch (dst->type) {
+            case GGML_TYPE_F32:  *(float *)      d = value;                        break;
+            case GGML_TYPE_F16:  *(ggml_fp16_t *) d = GGML_FP32_TO_FP16(value);    break;
+            case GGML_TYPE_BF16: *(ggml_bf16_t *) d = GGML_FP32_TO_BF16(value);    break;
+            default: GGML_ABORT("dup from f8: unsupported dst type %s", ggml_type_name(dst->type));
+        }
+    }
+}
+
 void ggml_compute_forward_dup(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -557,6 +610,10 @@ void ggml_compute_forward_dup(
                 else if (dst->type == GGML_TYPE_I32)  ggml_compute_forward_dup_flt<float, int32_t    >(params, dst);
                 else ggml_compute_forward_dup_to_q<float>(params, dst);
             } break;
+        case GGML_TYPE_F8_E4M3:
+            {
+                ggml_compute_forward_dup_from_f8_e4m3(params, dst);
+            } break;
         case GGML_TYPE_I32:
             {
                 if (dst->type == GGML_TYPE_F32) ggml_compute_forward_dup_flt<int32_t, float>(params, dst);
@@ -568,6 +625,9 @@ void ggml_compute_forward_dup(
                     ggml_compute_forward_dup_from_q(params, dst);
                     break;
                 }
+                GGML_LOG_ERROR("dup: unsupported src %s -> dst %s (tensor '%s' from '%s')\n",
+                               ggml_type_name(src0->type), ggml_type_name(dst->type),
+                               ggml_get_name(dst), ggml_get_name(src0));
                 GGML_ABORT("fatal error");
             }
     }
