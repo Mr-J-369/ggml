@@ -5,6 +5,7 @@
 #define HMX_UTILS_H
 
 #include "hvx-base.h"
+#include "matmul-ops.h"
 
 #include <assert.h>
 #include <hexagon_types.h>
@@ -218,5 +219,71 @@ static inline void hmx_interleave_cols_to_tiles(__fp16 * restrict tiles_out,
 
 #define HMX_CLRACC_F16() \
     "mxclracc.hf\n"
+
+// --- Integer (int8) HMX mode ---
+// Activations: unsigned bytes, crouton of 64 rows x 32 K, byte 32*row + k.
+// Weights: signed bytes, 2048-byte block of 32 K x 64 columns, two 1 KB halves of 32 columns,
+// w(k, c) at 128*(k/4) + 4*c + k%4. The accumulator is exact int32; it is read out as four
+// two's-complement byte planes (64 rows x 32 columns each) per 32-column half, one per plane scale.
+// Per-column table (256 bytes, one per half/pass/plane): words 0..31 hold the fp16 plane scale,
+// words 32..63 an int32 added to the accumulator before readout.
+
+static const uint16_t hmx_i8_plane_scale[4] = { 0x6000, 0x4000, 0x2000, 0x0800 };
+
+// acc += a (64 rows x 32 K) . w (32 K x 64 columns)
+static inline void hmx_i8_mpy(const uint8_t * a, const uint8_t * w) {
+    asm volatile(
+        "{\n"
+        "    activation.ub = mxmem(%0, %1):cm\n"
+        "    weight.b = mxmem(%2, %3):deep\n"
+        "}\n"
+        :: "r"(a), "r"(0x7ff), "r"(w), "r"(0x7ff)
+        : "memory");
+}
+
+// Reads the accumulator out as planes out[(h*4 + p)*2048] (h: 32-column half) and clears it.
+// tbl: the column group's tables, [(h*2 + pass)*4 + p][256 bytes].
+static inline void hmx_i8_store_acc(uint8_t * out, const uint8_t * tbl, uint32_t pass) {
+    for (uint32_t h = 0; h < 2; h++) {
+        for (uint32_t p = 0; p < 4; p++) {
+            uint8_t * o = out + (h * 4 + p) * HTP_MM_HMX_I8_CROUTON;
+            asm volatile("bias = mxmem2(%0)\n" :: "r"(tbl + ((h * 2 + pass) * 4 + p) * HTP_MM_HMX_I8_TABLE) : "memory");
+            if (p < 3) {
+                asm volatile("mxmem(%0, %1):after:retain:cm.ub = acc\n" :: "r"(o), "r"(0) : "memory");
+            } else {
+                asm volatile("mxmem(%0, %1):after:cm.ub = acc\n" :: "r"(o), "r"(0) : "memory");
+            }
+        }
+    }
+}
+
+// Table entries of column c (0..63) of a group. Activations are offset binary u = v + 32768 split into
+// a high and a low byte pass; the high pass removes the 128 * sum(w) the offset adds.
+static inline void hmx_i8_write_column_table(uint32_t * tbl, uint32_t c, int32_t sumw) {
+    const uint32_t h = c / 32, cc = c % 32;
+    for (uint32_t pass = 0; pass < 2; pass++) {
+        for (uint32_t p = 0; p < 4; p++) {
+            uint32_t * t = tbl + ((h * 2 + pass) * 4 + p) * 64;
+            t[cc]      = hmx_i8_plane_scale[p];
+            t[32 + cc] = pass == 0 ? (uint32_t) (-128 * sumw) : 0u;
+        }
+    }
+}
+
+// Four plane lines (rows s..s+3 x 32 columns, one byte each) -> the four int32 accumulator rows.
+static inline void hmx_i8_planes_to_acc(const uint8_t * p, HVX_Vector * acc) {
+    const HVX_Vector     p0  = *(const HVX_Vector *) (p);
+    const HVX_Vector     p1  = *(const HVX_Vector *) (p + HTP_MM_HMX_I8_CROUTON);
+    const HVX_Vector     p2  = *(const HVX_Vector *) (p + 2 * HTP_MM_HMX_I8_CROUTON);
+    const HVX_Vector     p3  = *(const HVX_Vector *) (p + 3 * HTP_MM_HMX_I8_CROUTON);
+    const HVX_VectorPair h01 = Q6_W_vshuff_VVR(p1, p0, -1);
+    const HVX_VectorPair h23 = Q6_W_vshuff_VVR(p3, p2, -1);
+    const HVX_VectorPair wlo = Q6_W_vshuff_VVR(Q6_V_lo_W(h23), Q6_V_lo_W(h01), -2);
+    const HVX_VectorPair whi = Q6_W_vshuff_VVR(Q6_V_hi_W(h23), Q6_V_hi_W(h01), -2);
+    acc[0] = Q6_V_lo_W(wlo);
+    acc[1] = Q6_V_hi_W(wlo);
+    acc[2] = Q6_V_lo_W(whi);
+    acc[3] = Q6_V_hi_W(whi);
+}
 
 #endif // HMX_UTILS_H

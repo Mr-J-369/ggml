@@ -2,6 +2,7 @@
 #include <HAP_farf.h>
 #include <hexagon_protos.h>
 #include <hexagon_types.h>
+#include <math.h>
 #include <string.h>
 
 #define GGML_COMMON_DECL_C
@@ -1073,6 +1074,557 @@ static void conv2d_pipeline_worker(unsigned int nth, unsigned int ith, void * da
     conv2d_store_output_worker(nth, ith, &st->store);
 }
 
+// ---- Integer HMX convolution (HTP_CONV2D_I8), used when the fp16 HMX mode is unusable ----
+// Output pixels are the HMX rows (a tile is 64 consecutive pixels of one output row) and output channels
+// the columns (groups of 64). K runs over (ky, kx, ic): activation croutons are stored per halo row, x tile
+// and kx shift, so each ky multiplies kw*icb consecutive croutons by the matching weight blocks.
+// An output row's K spans many input pixels, so activations share one per-tensor scale; they are 16-bit
+// offset binary split into a high and a low byte pass. Weights are int8 with one scale per output channel.
+
+#define CONV2D_I8_PX 64u
+#define CONV2D_I8_OC 64u
+
+// One perfect-shuffle stage over 2*n_half vectors: dst[2i], dst[2i+1] = interleave(src[i], src[i + n_half]) by elem bytes.
+static inline void conv2d_i8_shuffle_stage(HVX_Vector * dst, const HVX_Vector * src, uint32_t n_half, int32_t elem) {
+    for (uint32_t i = 0; i < n_half; i++) {
+        const HVX_VectorPair w = Q6_W_vshuff_VVR(src[i + n_half], src[i], elem);
+        dst[2 * i]     = Q6_V_lo_W(w);
+        dst[2 * i + 1] = Q6_V_hi_W(w);
+    }
+}
+
+struct conv2d_i8_layout {
+    size_t off_w8;
+    size_t off_tbl;
+    size_t off_wscale;
+    size_t off_wbias;
+    size_t off_woffs;    // vscatter offsets: source position (ic, ky, kx) -> int16 position (ky, kx, ic)
+    size_t off_act;      // one column group's int16 weight scratch reuses act/planes/rows before they are needed
+    size_t off_planes;
+    size_t off_rows;      // per thread: hi/lo byte rows of 32 channels, two 4 KB buffers the perfect shuffles
+    size_t row_bytes;     // ping-pong through (32 live vectors would spill to the stack), two DMA'd float row sets
+    size_t src_bytes;
+    size_t thread_bytes;
+    size_t total;
+};
+
+static size_t conv2d_i8_layout_build(struct conv2d_i8_layout * L, uint32_t kh, uint32_t kw, uint32_t icb,
+                                     uint32_t groups, uint32_t xb, uint32_t th, uint32_t up, uint32_t n_threads) {
+    const size_t kt = (size_t) kh * kw * icb;
+    size_t off = 0;
+    L->off_w8 = off;
+    off += (size_t) groups * kt * HTP_MM_HMX_I8_CROUTON;
+    L->off_tbl = off;
+    off += (size_t) groups * 2 * 2 * 4 * HTP_MM_HMX_I8_TABLE;
+    L->off_wscale = off;
+    off += (size_t) groups * CONV2D_I8_OC * sizeof(float);
+    L->off_wbias = off;
+    off += (size_t) groups * CONV2D_I8_OC * sizeof(float);
+    L->off_woffs = off;
+    off += (kt * 32 * sizeof(uint16_t) + 127) & ~(size_t) 127;
+    off = (off + HTP_MM_HMX_I8_CROUTON - 1) & ~(size_t) (HTP_MM_HMX_I8_CROUTON - 1);
+    const size_t scratch = off;
+    L->off_act = off;
+    off += 2 * (size_t) (th + kh - 1) * xb * kw * icb * HTP_MM_HMX_I8_CROUTON;
+    L->off_planes = off;
+    off += (size_t) th * xb * groups * 2 * 2 * 4 * HTP_MM_HMX_I8_CROUTON;
+    // a row holds xb tiles plus the kx halo, and an unaligned 128-byte read from the last tile's kx offset
+    L->row_bytes = ((size_t) xb * CONV2D_I8_PX + 66 + 127) & ~(size_t) 127;
+    // source floats of a row: the block plus halo, and 512 bytes for the 128-float window of the last load
+    L->src_bytes = (((size_t) (xb * CONV2D_I8_PX + kw - 1) / up + 1) * sizeof(float) + 512 + 127) & ~(size_t) 127;
+    L->thread_bytes = 2 * 32 * L->row_bytes + 2 * 4096 + 2 * 32 * L->src_bytes;
+    L->off_rows = off;
+    off += (size_t) n_threads * L->thread_bytes;
+    const size_t wq_end = scratch + (size_t) CONV2D_I8_OC * kt * 32 * sizeof(int16_t);
+    L->total = off > wq_end ? off : wq_end;
+    return L->total;
+}
+
+struct conv2d_i8_amax_state {
+    const float * src;
+    size_t        n;
+    float         part[32];
+};
+
+static void conv2d_i8_amax_worker(unsigned int nth, unsigned int ith, void * data) {
+    struct conv2d_i8_amax_state * st = (struct conv2d_i8_amax_state *) data;
+    size_t       i   = st->n * ith / nth;
+    const size_t end = st->n * (ith + 1) / nth;
+    HVX_Vector   vmax = Q6_V_vzero();
+    for (; i + 32 <= end; i += 32) {
+        vmax = Q6_Vsf_vmax_VsfVsf(vmax, hvx_vec_abs_f32(hvx_vmemu(st->src + i)));
+    }
+    float amax = hvx_vec_get_f32(hvx_vec_reduce_max_f32(vmax));
+    for (; i < end; i++) {
+        amax = fmaxf(amax, fabsf(st->src[i]));
+    }
+    st->part[ith] = amax;
+}
+
+struct conv2d_i8_weight_state {
+    const __fp16 *   w;        // [oc][ic][kh][kw]
+    const float *    bias;
+    const uint16_t * woffs;    // [ic * kh * kw] byte offsets into a column's int16 scratch
+    int16_t *        q;        // [64 columns][kh][kw][ic] quantized
+    uint8_t *        w8;       // this group's [kh*kw*icb][2048]
+    uint32_t *       tbl;      // this group's [2 halves][2 passes][4 planes][64 words]
+    float *          wscale;
+    float *          wbias;
+    uint32_t         area;
+    uint32_t         ic;
+    uint32_t         oc;
+    uint32_t         oc_first;
+};
+
+// Per output channel of one column group: scale = amax / 127, int16 quantized values scattered from source
+// order (ic, ky, kx) to K order (ky, kx, ic), and the column table.
+static void conv2d_i8_weight_quant_worker(unsigned int nth, unsigned int ith, void * data) {
+    const struct conv2d_i8_weight_state * st = (const struct conv2d_i8_weight_state *) data;
+    const uint32_t       n      = st->ic * st->area;
+    const HVX_VectorPred first  = Q6_Q_vsetq_R(64);
+    for (uint32_t c = ith; c < CONV2D_I8_OC; c += nth) {
+        const uint32_t o   = st->oc_first + c;
+        int16_t *      qc  = st->q + (size_t) c * n;
+        float          scale = 0.0f;
+        HVX_Vector     vsum  = Q6_V_vzero();
+        if (o < st->oc) {
+            const __fp16 * src  = st->w + (size_t) o * n;
+            HVX_Vector     vmax = Q6_V_vzero();
+            uint32_t       i    = 0;
+            for (; i + 64 <= n; i += 64) {
+                vmax = Q6_Vhf_vmax_VhfVhf(vmax, hvx_vec_abs_f16(hvx_vmemu(src + i)));
+            }
+            if (i < n) {
+                vmax = Q6_Vhf_vmax_VhfVhf(vmax, Q6_V_vmux_QVV(first, hvx_vec_abs_f16(hvx_vmemu(src + i)), Q6_V_vzero()));
+            }
+            __fp16 lanes[64] __attribute__((aligned(VLEN)));
+            *(HVX_Vector *) lanes = hvx_vec_reduce_max_f16(vmax);
+            const float amax = (float) lanes[0];
+            scale = amax / 127.0f;
+            const HVX_Vector vinv = hvx_vec_splat_f16((_Float16) (amax > 0.0f ? 127.0f / amax : 0.0f));
+            for (i = 0; i < n; i += 64) {
+                const HVX_Vector q = hvx_vec_i16_from_hf_rnd_sat(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(hvx_vmemu(src + i), vinv)));
+                const HVX_Vector offs = *(const HVX_Vector *) (st->woffs + i);
+                if (i + 64 <= n) {
+                    Q6_vscatter_RMVhV((size_t) qc, 2 * n - 1, offs, q);
+                    vsum = Q6_Vw_vdmpyacc_VwVhRh_sat(vsum, q, 0x00010001);
+                } else {
+                    Q6_vscatter_QRMVhV(first, (size_t) qc, 2 * n - 1, offs, q);
+                    vsum = Q6_Vw_vdmpyacc_VwVhRh_sat(vsum, Q6_V_vmux_QVV(first, q, Q6_V_vzero()), 0x00010001);
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < n; i += 64) {
+                const HVX_Vector offs = *(const HVX_Vector *) (st->woffs + i);
+                Q6_vscatter_QRMVhV(i + 64 <= n ? Q6_Q_vcmp_eq_VbVb(offs, offs) : first, (size_t) qc, 2 * n - 1, offs, Q6_V_vzero());
+            }
+        }
+        int32_t words[32] __attribute__((aligned(VLEN)));
+        *(HVX_Vector *) words = vsum;
+        int32_t sumw = 0;
+        for (uint32_t k = 0; k < 32; k++) {
+            sumw += words[k];
+        }
+        st->wscale[c] = scale;
+        st->wbias[c]  = o < st->oc && st->bias ? st->bias[o] : 0.0f;
+        hmx_i8_write_column_table(st->tbl, c, sumw);
+        // the scatters must land before the pack phase reads the scratch
+        asm volatile("vmem(%0 + #0):scatter_release\n" :: "r"(qc) : "memory");
+        (void) *(volatile HVX_Vector *) qc;
+    }
+}
+
+// One task per (K block, 32-column half). Four columns' 32 int8 values make one vector (column-major rows of
+// 32 bytes); five word perfect shuffles of the 8 vectors rotate (column, K/4) to (K/4, column): the :deep block.
+static void conv2d_i8_weight_pack_worker(unsigned int nth, unsigned int ith, void * data) {
+    const struct conv2d_i8_weight_state * st = (const struct conv2d_i8_weight_state *) data;
+    const uint32_t       n          = st->ic * st->area;
+    const uint32_t       kt         = n / 32u;
+    const HVX_VectorPred lower_half = Q6_Q_vsetq_R(64);
+    for (uint32_t u = ith; u < 2u * kt; u += nth) {
+        const uint32_t h = u % 2u, kb = u / 2u;
+        HVX_Vector     v[8];
+        for (uint32_t cg = 0; cg < 8; cg++) {
+            const int16_t * q0 = st->q + (size_t) (h * 32u + cg * 4u) * n + (size_t) kb * 32u;
+            const HVX_Vector v01 = Q6_V_vmux_QVV(lower_half, hvx_vmemu(q0), Q6_V_vror_VR(hvx_vmemu(q0 + n), 64));
+            const HVX_Vector v23 = Q6_V_vmux_QVV(lower_half, hvx_vmemu(q0 + 2 * n), Q6_V_vror_VR(hvx_vmemu(q0 + 3 * n), 64));
+            v[cg] = Q6_Vb_vpacke_VhVh(v23, v01);
+        }
+        for (uint32_t stage = 0; stage < 5; stage++) {
+            HVX_Vector t[8];
+            for (uint32_t i = 0; i < 4; i++) {
+                const HVX_VectorPair w = Q6_W_vshuff_VVR(v[i + 4], v[i], -4);
+                t[2 * i]     = Q6_V_lo_W(w);
+                t[2 * i + 1] = Q6_V_hi_W(w);
+            }
+            for (uint32_t i = 0; i < 8; i++) {
+                v[i] = t[i];
+            }
+        }
+        HVX_Vector * dst = (HVX_Vector *) (st->w8 + (size_t) kb * HTP_MM_HMX_I8_CROUTON + h * 1024u);
+        for (uint32_t i = 0; i < 8; i++) {
+            dst[i] = v[i];
+        }
+    }
+}
+
+struct conv2d_i8_act_state {
+    const float * src;
+    uint8_t *     act;          // [2 passes][halo row][x tile][kx][icb][2048]
+    size_t        plane_bytes;
+    struct htp_context * ctx;
+    uint8_t *     rows;         // per-thread scratch, see conv2d_i8_layout
+    size_t        row_bytes;
+    size_t        src_bytes;
+    size_t        thread_bytes;
+    float         inv;
+    uint32_t      src_w;
+    uint32_t      src_h;
+    uint32_t      iw;           // logical input size (after the fused 2x upscale)
+    uint32_t      ih;
+    uint32_t      up;
+    int32_t       y_first;      // logical input row of halo row 0
+    int32_t       x_first;      // logical input column of the block's first pixel, kx = 0
+    uint32_t      kw;
+    uint32_t      icb;
+    uint32_t      hh;
+    uint32_t      xb;
+};
+
+// 32 logical input values starting at x (x >= -1), zero outside the image.
+static inline HVX_Vector conv2d_i8_load32(const struct conv2d_i8_act_state * st, const float * row, int32_t x) {
+    const int32_t xs = x < 0 ? 0 : x;
+    HVX_Vector    v;
+    if (st->up == 1) {
+        v = hvx_vmemu(row + xs);
+    } else {
+        const HVX_Vector     in  = hvx_vmemu(row + (uint32_t) xs / 2u);
+        const HVX_VectorPair dup = Q6_W_vshuff_VVR(in, in, -4);
+        v = (xs & 1) ? Q6_V_valign_VVR(Q6_V_hi_W(dup), Q6_V_lo_W(dup), sizeof(float)) : Q6_V_lo_W(dup);
+    }
+    if (x < 0) {
+        v = Q6_V_valign_VVR(v, Q6_V_vzero(), 128 - 4 * (uint32_t) (-x));
+    }
+    if (x + 32 > (int32_t) st->iw) {
+        const int32_t valid = (int32_t) st->iw - x;
+        v = valid > 0 ? Q6_V_vmux_QVV(Q6_Q_vsetq_R(4 * valid), v, Q6_V_vzero()) : Q6_V_vzero();
+    }
+    return v;
+}
+
+// DMA the 32 source rows of task f (one halo row, 32 channels) into fbuf, unless the row is padding.
+static inline void conv2d_i8_act_fetch(const struct conv2d_i8_act_state * st, dma_queue * q, uint8_t * fbuf, uint32_t f,
+                                       uint32_t xs_src, uint32_t n_src) {
+    const int32_t y = st->y_first + (int32_t) (f / st->icb);
+    if (y < 0 || y >= (int32_t) st->ih) {
+        return;
+    }
+    const float * src = st->src + ((size_t) (32u * (f % st->icb)) * st->src_h + (uint32_t) y / st->up) * st->src_w + xs_src;
+    while (!dma_queue_push(q, dma_make_ptr(fbuf, src), st->src_bytes, (size_t) st->src_h * st->src_w * sizeof(float),
+                           n_src * sizeof(float), 32)) {
+        dma_queue_flush(q);
+    }
+}
+
+// One task per (halo row, 32-channel block): the 32 channel rows are quantized to 16-bit offset binary
+// (high and low byte rows), then every (x tile, kx) crouton is a 32 x 64 -> 64 x 32 byte transpose of
+// those rows read at the kx offset: five byte perfect shuffles rotate the index (ch, px) to (px, ch).
+static void conv2d_i8_act_worker(unsigned int nth, unsigned int ith, void * data) {
+    const struct conv2d_i8_act_state * st = (const struct conv2d_i8_act_state *) data;
+    const HVX_Vector magic  = Q6_V_vsplat_R(0x4B408000);  // 1.5 * 2^23 + 32768: low bits of the sum = round(v) + 32768
+    const HVX_Vector fbias  = Q6_V_vsplat_R(0x4B400000);
+    const HVX_Vector vinv   = hvx_vec_splat_f32(st->inv);
+    const HVX_Vector pad_hi = Q6_V_vsplat_R(0x80808080);
+    const HVX_Vector pad_lo = Q6_V_vzero();
+    const HVX_VectorPred lower_half = Q6_Q_vsetq_R(64);
+    const uint32_t   ext    = st->xb * CONV2D_I8_PX + st->kw - 1u;
+    uint8_t *    rows_hi = st->rows + (size_t) ith * st->thread_bytes;
+    uint8_t *    rows_lo = rows_hi + 32 * st->row_bytes;
+    HVX_Vector * buf_a   = (HVX_Vector *) (rows_hi + 2 * 32 * st->row_bytes);
+    HVX_Vector * buf_b   = buf_a + 32;
+    uint8_t *    fbuf    = (uint8_t *) (buf_b + 32);
+    dma_queue *  q       = st->ctx->dma[ith];
+    const uint32_t n_units = st->hh * st->icb;
+    const uint32_t xs_src  = (uint32_t) (st->x_first < 0 ? 0 : st->x_first) / st->up;
+    const uint32_t n_src   = hex_smin((ext + st->up - 1u) / st->up + 1u, st->src_w - xs_src);
+    if (ith < n_units) {
+        conv2d_i8_act_fetch(st, q, fbuf, ith, xs_src, n_src);
+    }
+    for (uint32_t u = ith, slot = 0; u < n_units; u += nth, slot ^= 1u) {
+        const uint32_t sy = u / st->icb, ib = u % st->icb;
+        const int32_t  y  = st->y_first + (int32_t) sy;
+        if (u + nth < n_units) {
+            conv2d_i8_act_fetch(st, q, fbuf + (size_t) (slot ^ 1u) * 32 * st->src_bytes, u + nth, xs_src, n_src);
+        }
+        if (y >= 0 && y < (int32_t) st->ih) {
+            dma_queue_pop(q);
+        }
+        for (uint32_t c = 0; c < 32; c++) {
+            HVX_Vector * rh = (HVX_Vector *) (rows_hi + c * st->row_bytes);
+            HVX_Vector * rl = (HVX_Vector *) (rows_lo + c * st->row_bytes);
+            if (y < 0 || y >= (int32_t) st->ih) {
+                for (uint32_t e = 0; e < ext; e += 128) {
+                    rh[e / 128] = pad_hi;
+                    rl[e / 128] = pad_lo;
+                }
+                continue;
+            }
+            const float * row = (const float *) (fbuf + ((size_t) slot * 32 + c) * st->src_bytes) - xs_src;
+            for (uint32_t e = 0; e < ext; e += 128) {
+                HVX_Vector uw[4];
+                for (uint32_t qq = 0; qq < 4; qq++) {
+                    const HVX_Vector x   = conv2d_i8_load32(st, row, st->x_first + (int32_t) (e + 32u * qq));
+                    const HVX_Vector sum = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(x, vinv), magic);
+                    uw[qq] = Q6_Vw_vsub_VwVw(Q6_Vsf_equals_Vqf32(sum), fbias);
+                }
+                const HVX_Vector h01 = Q6_Vh_vpacke_VwVw(uw[1], uw[0]);
+                const HVX_Vector h23 = Q6_Vh_vpacke_VwVw(uw[3], uw[2]);
+                rl[e / 128] = Q6_Vb_vpacke_VhVh(h23, h01);
+                rh[e / 128] = Q6_Vb_vpacko_VhVh(h23, h01);
+            }
+        }
+        for (uint32_t pass = 0; pass < 2; pass++) {
+            const uint8_t * rows = pass ? rows_lo : rows_hi;
+            for (uint32_t tx = 0; tx < st->xb; tx++) {
+                for (uint32_t kx = 0; kx < st->kw; kx++) {
+                    const size_t off = (size_t) tx * CONV2D_I8_PX + kx;
+                    for (uint32_t m = 0; m < 16; m++) {
+                        const HVX_Vector a = hvx_vmemu(rows + (2 * m) * st->row_bytes + off);
+                        const HVX_Vector b = hvx_vmemu(rows + (2 * m + 1) * st->row_bytes + off);
+                        buf_a[m] = Q6_V_vmux_QVV(lower_half, a, Q6_V_vror_VR(b, 64));
+                    }
+                    HVX_Vector * out = (HVX_Vector *) (st->act + pass * st->plane_bytes +
+                                                       ((((size_t) sy * st->xb + tx) * st->kw + kx) * st->icb + ib) *
+                                                           HTP_MM_HMX_I8_CROUTON);
+                    conv2d_i8_shuffle_stage(buf_b, buf_a, 8, -1);
+                    conv2d_i8_shuffle_stage(buf_a, buf_b, 8, -1);
+                    conv2d_i8_shuffle_stage(buf_b, buf_a, 8, -1);
+                    conv2d_i8_shuffle_stage(buf_a, buf_b, 8, -1);
+                    conv2d_i8_shuffle_stage(out, buf_a, 8, -1);
+                }
+            }
+        }
+    }
+}
+
+struct conv2d_i8_hmx_job {
+    const uint8_t * act;
+    size_t          plane_bytes;
+    const uint8_t * w8;
+    const uint8_t * tbl;
+    uint8_t *       planes;     // [tile][group][2 passes][2 halves][4 planes][2048]
+    uint32_t        th;
+    uint32_t        xb;
+    uint32_t        groups;
+    uint32_t        kh;
+    uint32_t        run;        // kw * icb croutons per ky
+};
+
+static void conv2d_i8_hmx_worker(void * data) {
+    const struct conv2d_i8_hmx_job * job = (const struct conv2d_i8_hmx_job *) data;
+    const size_t kt = (size_t) job->kh * job->run;
+    for (uint32_t oy = 0; oy < job->th; oy++) {
+        for (uint32_t tx = 0; tx < job->xb; tx++) {
+            const uint32_t mt = oy * job->xb + tx;
+            for (uint32_t g = 0; g < job->groups; g++) {
+                for (uint32_t pass = 0; pass < 2; pass++) {
+                    for (uint32_t ky = 0; ky < job->kh; ky++) {
+                        const uint8_t * a = job->act + pass * job->plane_bytes +
+                                            ((size_t) ((oy + ky) * job->xb + tx) * job->run) * HTP_MM_HMX_I8_CROUTON;
+                        const uint8_t * w = job->w8 + ((size_t) g * kt + (size_t) ky * job->run) * HTP_MM_HMX_I8_CROUTON;
+                        for (uint32_t j = 0; j < job->run; j++) {
+                            hmx_i8_mpy(a + (size_t) j * HTP_MM_HMX_I8_CROUTON, w + (size_t) j * HTP_MM_HMX_I8_CROUTON);
+                        }
+                    }
+                    hmx_i8_store_acc(job->planes + ((((size_t) mt * job->groups + g) * 2 + pass) * 2) * 4 * HTP_MM_HMX_I8_CROUTON,
+                                     job->tbl + (size_t) g * 2 * 2 * 4 * HTP_MM_HMX_I8_TABLE, pass);
+                }
+            }
+        }
+    }
+}
+
+struct conv2d_i8_out_state {
+    const uint8_t * planes;
+    const float *   wscale;
+    const float *   wbias;
+    const float *   residual;
+    float *         dst;
+    uint8_t *       scratch;      // per-thread areas, see conv2d_i8_layout
+    size_t          row_bytes;
+    size_t          thread_bytes;
+    float           act_scale;
+    uint32_t        ow;
+    uint32_t        oh;
+    uint32_t        oc;
+    uint32_t        oc_first;
+    uint32_t        y0;
+    uint32_t        x0;
+    uint32_t        xb;
+    uint32_t        groups;
+    uint32_t        n_units;
+};
+
+// One task per (pixel tile, column group, 32-channel half, 32-pixel half): 32 pixel rows of 32 channels are
+// combined, transposed to channel rows and stored to the planar output.
+static void conv2d_i8_out_worker(unsigned int nth, unsigned int ith, void * data) {
+    const struct conv2d_i8_out_state * st = (const struct conv2d_i8_out_state *) data;
+    const HVX_Vector k256 = hvx_vec_splat_f32(256.0f);
+    const HVX_Vector vas  = hvx_vec_splat_f32(st->act_scale);
+    HVX_Vector * buf_a = (HVX_Vector *) (st->scratch + (size_t) ith * st->thread_bytes + 2 * 32 * st->row_bytes);
+    HVX_Vector * buf_b = buf_a + 32;
+    for (uint32_t u = ith; u < st->n_units; u += nth) {
+        const uint32_t q = u % 2u, h = (u / 2u) % 2u, g = (u / 4u) % st->groups, mt = u / (4u * st->groups);
+        const uint32_t oc_base = st->oc_first + g * CONV2D_I8_OC + 32u * h;
+        const uint32_t x       = st->x0 + (mt % st->xb) * CONV2D_I8_PX + 32u * q;
+        if (oc_base >= st->oc || x >= st->ow) {
+            continue;
+        }
+        const uint32_t  y  = st->y0 + mt / st->xb;
+        const uint8_t * hi = st->planes + ((((size_t) mt * st->groups + g) * 2 + 0) * 2 + h) * 4 * HTP_MM_HMX_I8_CROUTON;
+        const uint8_t * lo = st->planes + ((((size_t) mt * st->groups + g) * 2 + 1) * 2 + h) * 4 * HTP_MM_HMX_I8_CROUTON;
+        const HVX_Vector cs = Q6_Vsf_equals_Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(*(const HVX_Vector *) (st->wscale + g * CONV2D_I8_OC + 32u * h), vas));
+        const HVX_Vector bv = *(const HVX_Vector *) (st->wbias + g * CONV2D_I8_OC + 32u * h);
+
+        for (uint32_t r4 = 0; r4 < 8; r4++) {
+            HVX_Vector ah[4], al[4];
+            const size_t s0 = 32u * q + 4u * r4;
+            hmx_i8_planes_to_acc(hi + 32u * s0, ah);
+            hmx_i8_planes_to_acc(lo + 32u * s0, al);
+            for (uint32_t j = 0; j < 4; j++) {
+                const HVX_Vector sum = Q6_Vsf_equals_Vqf32(
+                    Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(ah[j]), k256), Q6_Vsf_equals_Vw(al[j])));
+                buf_a[r4 * 4 + j] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sum, cs), bv));
+            }
+        }
+        // 32x32 word transpose: five perfect shuffles of rows i and i+16
+        conv2d_i8_shuffle_stage(buf_b, buf_a, 16, -4);
+        conv2d_i8_shuffle_stage(buf_a, buf_b, 16, -4);
+        conv2d_i8_shuffle_stage(buf_b, buf_a, 16, -4);
+        conv2d_i8_shuffle_stage(buf_a, buf_b, 16, -4);
+        conv2d_i8_shuffle_stage(buf_b, buf_a, 16, -4);
+        const HVX_Vector * r = buf_b;
+        const uint32_t n_valid = hex_smin(32u, st->ow - x);
+        for (uint32_t c = 0; c < 32u && oc_base + c < st->oc; c++) {
+            const size_t off = ((size_t) (oc_base + c) * st->oh + y) * st->ow + x;
+            HVX_Vector   v   = r[c];
+            if (st->residual) {
+                v = hvx_vec_add_f32_f32(v, hvx_vmemu(st->residual + off));
+            }
+            hvx_vec_store_u(st->dst + off, n_valid * sizeof(float), v);
+        }
+    }
+    asm volatile("syncht" ::: "memory");
+}
+
+static int op_conv2d_i8(struct htp_ops_context * octx, const struct htp_conv2d_kernel_params * kp) {
+    const struct htp_tensor * src = octx->src[1];
+    const struct htp_tensor * dst = octx->dst;
+    if (src->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32 || kp->kh != kp->kw || kp->ic % 32u != 0 ||
+        (kp->flags & (HTP_CONV2D_CAUSAL3D | HTP_CONV2D_DUP_UP_RESIDUAL))) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    const uint32_t kh = kp->kh, kw = kp->kw, ic = kp->ic, oc = kp->oc, icb = ic / 32u;
+    const uint32_t pad = (kw - 1u) / 2u;
+    const uint32_t up  = (kp->flags & HTP_CONV2D_UPSCALE2) ? 2u : 1u;
+    const uint32_t ow = dst->ne[0], oh = dst->ne[1];
+    const uint32_t xt = (ow + CONV2D_I8_PX - 1u) / CONV2D_I8_PX;
+    const uint32_t g_total = (oc + CONV2D_I8_OC - 1u) / CONV2D_I8_OC;
+
+    struct conv2d_i8_layout L;
+    uint32_t groups = 0, xb = 0, th = 0;
+    for (uint32_t g = g_total; g >= 1 && !groups; g--) {
+        for (uint32_t x = xt; x >= 1 && !groups; x--) {
+            for (uint32_t t = hex_smin(oh, 8u); t >= 1; t--) {
+                if (conv2d_i8_layout_build(&L, kh, kw, icb, g, x, t, up, octx->n_threads) <= octx->ctx->vtcm_size) {
+                    groups = g, xb = x, th = t;
+                    break;
+                }
+            }
+        }
+    }
+    if (!groups) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+    conv2d_i8_layout_build(&L, kh, kw, icb, groups, xb, th, up, octx->n_threads);
+    uint8_t * base = (uint8_t *) octx->ctx->vtcm_base;
+
+    struct conv2d_i8_amax_state amax_st = {
+        .src = (const float *) src->data, .n = (size_t) src->ne[0] * src->ne[1] * src->ne[2],
+    };
+    work_queue_run(octx->ctx->work_queue, conv2d_i8_amax_worker, &amax_st, octx->n_threads);
+    float amax = 0.0f;
+    for (uint32_t i = 0; i < octx->n_threads; i++) {
+        amax = fmaxf(amax, amax_st.part[i]);
+    }
+
+    {
+        uint16_t * woffs = (uint16_t *) (base + L.off_woffs);
+        const uint32_t area = kh * kw;
+        for (uint32_t m = 0; m < ic * area; m++) {
+            woffs[m] = (uint16_t) (2u * ((m % area) * ic + m / area));
+        }
+    }
+    const float * bias     = (kp->flags & HTP_CONV2D_BIAS) ? (const float *) octx->src[2]->data : NULL;
+    const float * residual = (kp->flags & HTP_CONV2D_RESIDUAL) ? (const float *) octx->src[3]->data : NULL;
+    const uint32_t xblocks = (xt + xb - 1u) / xb, yblocks = (oh + th - 1u) / th;
+
+    for (uint32_t g0 = 0; g0 < g_total; g0 += groups) {
+        const uint32_t gc = hex_smin(groups, g_total - g0);
+        for (uint32_t gl = 0; gl < gc; gl++) {
+            struct conv2d_i8_weight_state w_st = {
+                .w = (const __fp16 *) octx->src[0]->data, .bias = bias, .woffs = (const uint16_t *) (base + L.off_woffs),
+                .q = (int16_t *) (base + L.off_act), .w8 = base + L.off_w8 + (size_t) gl * kh * kw * icb * HTP_MM_HMX_I8_CROUTON,
+                .tbl = (uint32_t *) (base + L.off_tbl) + (size_t) gl * 2 * 2 * 4 * 64,
+                .wscale = (float *) (base + L.off_wscale) + gl * CONV2D_I8_OC,
+                .wbias = (float *) (base + L.off_wbias) + gl * CONV2D_I8_OC, .area = kh * kw, .ic = ic, .oc = oc,
+                .oc_first = (g0 + gl) * CONV2D_I8_OC,
+            };
+            work_queue_run(octx->ctx->work_queue, conv2d_i8_weight_quant_worker, &w_st, octx->n_threads);
+            work_queue_run(octx->ctx->work_queue, conv2d_i8_weight_pack_worker, &w_st, octx->n_threads);
+        }
+
+        for (uint32_t by = 0; by < yblocks; by++) {
+            const uint32_t y0 = by * th, bth = hex_smin(th, oh - y0);
+            for (uint32_t bx = 0; bx < xblocks; bx++) {
+                const uint32_t bxb = hex_smin(xb, xt - bx * xb);
+                const uint32_t x0  = bx * xb * CONV2D_I8_PX;
+                const size_t plane_bytes = (size_t) (bth + kh - 1u) * bxb * kw * icb * HTP_MM_HMX_I8_CROUTON;
+
+                struct conv2d_i8_act_state a_st = {
+                    .src = (const float *) src->data, .act = base + L.off_act, .plane_bytes = plane_bytes,
+                    .ctx = octx->ctx, .rows = base + L.off_rows, .row_bytes = L.row_bytes, .src_bytes = L.src_bytes,
+                    .thread_bytes = L.thread_bytes,
+                    .inv = amax > 0.0f ? 32767.0f / amax : 0.0f, .src_w = src->ne[0], .src_h = src->ne[1],
+                    .iw = src->ne[0] * up, .ih = src->ne[1] * up, .up = up,
+                    .y_first = (int32_t) y0 - (int32_t) pad, .x_first = (int32_t) x0 - (int32_t) pad,
+                    .kw = kw, .icb = icb, .hh = bth + kh - 1u, .xb = bxb,
+                };
+                work_queue_run(octx->ctx->work_queue, conv2d_i8_act_worker, &a_st, octx->n_threads);
+
+                struct conv2d_i8_hmx_job job = {
+                    .act = base + L.off_act, .plane_bytes = plane_bytes, .w8 = base + L.off_w8,
+                    .tbl = base + L.off_tbl, .planes = base + L.off_planes, .th = bth, .xb = bxb, .groups = gc,
+                    .kh = kh, .run = kw * icb,
+                };
+                hmx_queue_push(octx->ctx->hmx_queue, hmx_queue_make_desc(conv2d_i8_hmx_worker, &job));
+                hmx_queue_pop(octx->ctx->hmx_queue);
+
+                struct conv2d_i8_out_state o_st = {
+                    .planes = base + L.off_planes, .wscale = (const float *) (base + L.off_wscale),
+                    .scratch = base + L.off_rows, .row_bytes = L.row_bytes, .thread_bytes = L.thread_bytes,
+                    .wbias = (const float *) (base + L.off_wbias), .residual = residual, .dst = (float *) dst->data,
+                    .act_scale = amax / 32767.0f, .ow = ow, .oh = oh, .oc = oc, .oc_first = g0 * CONV2D_I8_OC,
+                    .y0 = y0, .x0 = x0, .xb = bxb, .groups = gc, .n_units = bth * bxb * gc * 4u,
+                };
+                work_queue_run(octx->ctx->work_queue, conv2d_i8_out_worker, &o_st, octx->n_threads);
+            }
+        }
+    }
+    return HTP_STATUS_OK;
+}
+
 int op_conv2d(struct htp_ops_context * octx) {
     const struct htp_tensor * weight = octx->src[0];
     const struct htp_tensor * src = octx->src[1];
@@ -1128,6 +1680,9 @@ int op_conv2d(struct htp_ops_context * octx) {
     }
     if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
         return HTP_STATUS_OK;
+    }
+    if (kp->flags & HTP_CONV2D_I8) {
+        return op_conv2d_i8(octx, kp);
     }
 
     const uint32_t oc = kp->oc;

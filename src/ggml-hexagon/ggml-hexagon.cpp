@@ -443,6 +443,7 @@ struct ggml_hexagon_session {
     uint32_t n_threads   = 0;
     uint32_t n_hvx       = 0;
     uint32_t n_hmx       = 0;
+    bool     hmx_i8      = false;  // HMX present but its fp16 mode failed the self-test: integer matmul and conv2d only
     uint64_t vtcm_size   = 0;
     size_t   max_vmem    = 0;
     size_t   max_bufsize = 0;
@@ -1565,7 +1566,7 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
     }
 
     if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-        ggml_hexagon_is_conv2d_hmx_weight(tensor)) {
+        sess->n_hmx > 0 && ggml_hexagon_is_conv2d_hmx_weight(tensor)) {
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         repack_conv2d_f16_hmx(tensor, data, size);
         return;
@@ -1626,7 +1627,7 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
     }
 
     if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-        ggml_hexagon_is_conv2d_hmx_weight(tensor)) {
+        sess->n_hmx > 0 && ggml_hexagon_is_conv2d_hmx_weight(tensor)) {
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         unpack_conv2d_f16_hmx(data, tensor, size);
         return;
@@ -4630,12 +4631,55 @@ static void ggml_hexagon_precompute_hvx_mm_params(
     }
 }
 
+static bool ggml_hexagon_precompute_hmx_i8_mm_params(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    bool is_matmul_id,
+    bool is_batched,
+    int effective_ne11,
+    struct htp_mm_kernel_params * kparams
+) {
+    if (is_matmul_id || is_batched || src1->type != GGML_TYPE_F32 || !ggml_hexagon_is_repack_type(src0->type) ||
+        src0->type == GGML_TYPE_F8_E4M3) {
+        return false;
+    }
+    const int ne00 = src0->ne[0];
+    const int ne01 = src0->ne[1];
+    if (ne00 % 128 != 0 || ne01 % HTP_MM_HMX_I8_COLS != 0 || effective_ne11 <= HTP_MM_HMX_MIN_NROWS) {
+        return false;
+    }
+    if (src0->nb[0] > src0->nb[1] || src1->nb[0] > src1->nb[1]) {
+        return false;
+    }
+    uint32_t m_chunk = 0, n_chunk = 0, k_chunk = 0;
+    size_t vtcm_size = 0;
+    const int aligned_tile_size = htp_mm_get_weight_aligned_tile_size(src0->type);
+    if (!htp_mm_hmx_i8_solve((uint32_t) effective_ne11, (uint32_t) ne00, (uint32_t) aligned_tile_size, sess->vtcm_size,
+                             &m_chunk, &n_chunk, &k_chunk, &vtcm_size)) {
+        return false;
+    }
+    kparams->kernel_type       = HTP_MM_KERNEL_HMX_I8;
+    kparams->n_hmx             = 1;
+    kparams->m_chunk           = (int32_t) m_chunk;
+    kparams->n_chunk           = (int32_t) n_chunk;
+    kparams->n_prefetch        = (int32_t) k_chunk;
+    kparams->n_threads         = (int32_t) sess->n_threads;
+    kparams->n_act_threads     = (int32_t) sess->n_threads;
+    kparams->div_n_act_threads = init_fastdiv_values(sess->n_threads);
+    kparams->tile_size         = htp_mm_get_weight_tile_size(src0->type);
+    kparams->aligned_tile_size = aligned_tile_size;
+    kparams->vtcm_size         = (int32_t) vtcm_size;
+    return true;
+}
+
 static void ggml_hexagon_precompute_matmul_params_impl(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * src0,
     const struct ggml_tensor * src1,
     const struct ggml_tensor * dst,
     const size_t src2_row_size,
+    bool allow_hmx_i8,
     struct htp_mm_kernel_params * kparams
 ) {
     memset(kparams, 0, sizeof(*kparams));
@@ -4673,6 +4717,11 @@ static void ggml_hexagon_precompute_matmul_params_impl(
         }
     }
 
+    if (allow_hmx_i8 && sess->hmx_i8 &&
+        ggml_hexagon_precompute_hmx_i8_mm_params(sess, src0, src1, is_matmul_id, is_batched, effective_ne11, kparams)) {
+        goto finalize;
+    }
+
     // Fallback to HVX parameter computation
     ggml_hexagon_precompute_hvx_mm_params(sess, src0, src1, dst, wtype, ne02, ne03, ne10, ne11, ne12, ne13, is_matmul_id, src2_row_size, vtcm_budget, kparams);
 
@@ -4691,7 +4740,7 @@ static void ggml_hexagon_precompute_matmul_params(
     const struct ggml_tensor * dst,
     struct htp_mm_kernel_params * kparams
 ) {
-    ggml_hexagon_precompute_matmul_params_impl(sess, src0, src1, dst, 0, kparams);
+    ggml_hexagon_precompute_matmul_params_impl(sess, src0, src1, dst, 0, true, kparams);
 }
 
 static void ggml_hexagon_precompute_segmented_matmul_params(
@@ -4708,7 +4757,7 @@ static void ggml_hexagon_precompute_segmented_matmul_params(
     joined.nb[1] = joined.ne[0] * joined.nb[0];
     joined.nb[2] = joined.ne[1] * joined.nb[1];
     joined.nb[3] = joined.ne[2] * joined.nb[2];
-    ggml_hexagon_precompute_matmul_params_impl(sess, src0, &joined, dst, 0, kparams);
+    ggml_hexagon_precompute_matmul_params_impl(sess, src0, &joined, dst, 0, false, kparams);
 }
 
 static void ggml_hexagon_precompute_fused_matmul_add_params(
@@ -4719,7 +4768,7 @@ static void ggml_hexagon_precompute_fused_matmul_add_params(
     const struct ggml_tensor * dst,
     struct htp_mm_kernel_params * kparams
 ) {
-    ggml_hexagon_precompute_matmul_params_impl(sess, src0, src1, dst, src2->nb[1], kparams);
+    ggml_hexagon_precompute_matmul_params_impl(sess, src0, src1, dst, src2->nb[1], false, kparams);
 }
 
 static void ggml_hexagon_precompute_unary_params(
@@ -5025,7 +5074,7 @@ static void ggml_hexagon_precompute_fused_mmidnx_params(
     int32_t n_weights,
     struct htp_mm_kernel_params * kparams
 ) {
-    ggml_hexagon_precompute_matmul_params_impl(sess, src0, src1, dst, 0, kparams);
+    ggml_hexagon_precompute_matmul_params_impl(sess, src0, src1, dst, 0, false, kparams);
     kparams->n_weights = n_weights;
 }
 
@@ -5808,6 +5857,9 @@ static bool ggml_hexagon_precompute_conv2d_params(
         if (op->op == GGML_OP_CONV_2D_BIAS || op->src[2] != nullptr) {
             kparams->flags |= HTP_CONV2D_BIAS;
         }
+        if (sess->n_hmx == 0) {
+            kparams->flags |= HTP_CONV2D_I8;
+        }
         HEX_VERBOSE("ggml-hex: conv2d tile %ux%u (%u M tiles, %u/%u N tiles), VTCM %u/%zu bytes\n",
                     kparams->tile_w, kparams->tile_h, kparams->m_tiles,
                     kparams->n_tiles_per_block, kparams->n_tiles,
@@ -5821,7 +5873,9 @@ static bool ggml_hexagon_supported_conv2d(const struct ggml_hexagon_session * se
     const struct ggml_tensor * src = op->src[1];
     const struct ggml_tensor * bias = op->src[2];
     const struct ggml_tensor * residual = op->src[3];
-    if (sess->n_hmx == 0 || !weight || !src || weight->type != GGML_TYPE_F16 ||
+    if (!weight || !src ||
+        (sess->n_hmx == 0 && (!sess->hmx_i8 || src->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || residual)) ||
+        weight->type != GGML_TYPE_F16 ||
         (src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_F16) ||
         (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16) ||
         (src->type == GGML_TYPE_F16 && op->type != GGML_TYPE_F16)) {
@@ -7170,6 +7224,11 @@ static void ggml_hexagon_hmx_selftest(ggml_backend_t backend, ggml_backend_dev_t
                                   : "WRONG";
         GGML_LOG_INFO("ggml-hex: %s HMX F16 self-test: %s, rel-err %.4f, out/ref %.3f, max-err %.3g\n",
                       sess->c_name(), verdict_f16, rel_f16, ratio_f16, maxerr);
+        if (st == GGML_STATUS_SUCCESS && (rel >= 0.05 || rel_f16 >= 0.05)) {
+            sess->n_hmx  = 0;
+            sess->hmx_i8 = true;
+            GGML_LOG_INFO("ggml-hex: %s HMX fp16 mode unusable: using integer HMX matmul\n", sess->c_name());
+        }
     }
     if (ba) ggml_backend_buffer_free(ba);
     if (bw) ggml_backend_buffer_free(bw);

@@ -16,6 +16,7 @@ enum htp_conv2d_flags {
     HTP_CONV2D_UPSCALE2 = 1u << 2,
     HTP_CONV2D_CAUSAL3D = 1u << 3,
     HTP_CONV2D_DUP_UP_RESIDUAL = 1u << 4,
+    HTP_CONV2D_I8 = 1u << 5,  // integer HMX path (fp16 HMX mode unusable)
 };
 
 struct htp_conv2d_kernel_params {

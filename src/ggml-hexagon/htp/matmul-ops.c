@@ -2889,6 +2889,315 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
     return 0;
 }
 
+// ---- Integer HMX matmul (HTP_MM_KERNEL_HMX_I8) ----
+//
+// For HMX units without a working fp16 mode. One pass computes acc = sum_k a[m,k] * w[k,c] exactly in int32 from
+// uint8 activations (":cm" croutons: byte 32*s + k of a 2 KB block, 64 rows x 32 K) and int8 weights (":deep" 2 KB
+// blocks: columns 0..31 then 32..63, w(k,c) at byte 128*(k/4) + 4*c + k%4). Four non-saturating ":cm.ub" stores
+// of the retained accumulator at scales 1, 2^-8, 2^-16, 2^-24 (fp16 512, 2, 2^-7, 2^-15 over the implicit /512)
+// give its four two's-complement bytes; the table's high word is an int32 added exactly before the store.
+// Activations are quantized per row to v in [-32767, 32767] and fed as u = v + 32768 = 256*hi + lo, so
+// sum v*w = 256 * (sum hi*w - 128 * sum w) + sum lo*w: the hi pass carries bias -128 * sum_k w[k,c].
+
+// out[j] = 32-byte chunk j of each of v0..v3, in order: a 4x4 transpose of 32-byte chunks.
+static inline void hmx_i8_transpose4x32(HVX_Vector v0, HVX_Vector v1, HVX_Vector v2, HVX_Vector v3, HVX_Vector * out) {
+    const HVX_VectorPair p01 = Q6_W_vshuff_VVR(v1, v0, -32);
+    const HVX_VectorPair p23 = Q6_W_vshuff_VVR(v3, v2, -32);
+    const HVX_VectorPair lo  = Q6_W_vshuff_VVR(Q6_V_lo_W(p23), Q6_V_lo_W(p01), -64);
+    const HVX_VectorPair hi  = Q6_W_vshuff_VVR(Q6_V_hi_W(p23), Q6_V_hi_W(p01), -64);
+    out[0] = Q6_V_lo_W(lo);
+    out[1] = Q6_V_hi_W(lo);
+    out[2] = Q6_V_lo_W(hi);
+    out[3] = Q6_V_hi_W(hi);
+}
+
+typedef struct {
+    const float * src;
+    uint8_t *     act;
+    float *       row_scale;
+    size_t        plane_bytes;
+    int           act_stride;
+    int           n_rows;
+    int           m_pad;
+    int           k;
+} hmx_i8_act_state_t;
+
+// Rows are processed four at a time so every 128-byte crouton line (rows s..s+3 x 32 K) is written whole.
+static void hmx_i8_quantize_act_worker(unsigned int n, unsigned int i, void * data) {
+    const hmx_i8_act_state_t * st = (const hmx_i8_act_state_t *) data;
+    const int        kt    = st->k / 32;
+    const HVX_Vector magic = Q6_V_vsplat_R(0x4B408000);  // 1.5 * 2^23 + 32768: low bits of the sum = round(v) + 32768
+    const HVX_Vector bias  = Q6_V_vsplat_R(0x4B400000);
+    const HVX_Vector zero  = Q6_V_vzero();
+    for (int r0 = 4 * (int) i; r0 < st->m_pad; r0 += 4 * (int) n) {
+        const float * x[4];
+        HVX_Vector    inv[4];
+        for (int j = 0; j < 4; j++) {
+            const int r = r0 + j;
+            x[j] = r < st->n_rows ? st->src + (size_t) r * st->act_stride : NULL;
+            float amax = 0.0f;
+            if (x[j]) {
+                HVX_Vector vmax = zero;
+                for (int kk = 0; kk < st->k; kk += 32) {
+                    vmax = Q6_Vsf_vmax_VsfVsf(vmax, hvx_vec_abs_f32(*(const HVX_UVector *) (x[j] + kk)));
+                }
+                amax = hvx_vec_get_f32(hvx_vec_reduce_max_f32(vmax));
+            }
+            st->row_scale[r] = amax / 32767.0f;
+            inv[j] = hvx_vec_splat_f32(amax > 0.0f ? 32767.0f / amax : 0.0f);
+        }
+        uint8_t * hi_base = st->act + (size_t) (r0 / HTP_MM_HMX_I8_ROWS) * kt * HTP_MM_HMX_I8_CROUTON +
+                            32 * (r0 % HTP_MM_HMX_I8_ROWS);
+        uint8_t * lo_base = hi_base + st->plane_bytes;
+        for (int kk = 0; kk < st->k; kk += 128) {
+            HVX_Vector hi[4], lo[4];
+            for (int j = 0; j < 4; j++) {
+                HVX_Vector u[4];
+                for (int q = 0; q < 4; q++) {
+                    const HVX_Vector xv  = x[j] ? *(const HVX_UVector *) (x[j] + kk + 32 * q) : zero;
+                    const HVX_Vector sum = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(xv, inv[j]), magic);
+                    u[q] = Q6_Vw_vsub_VwVw(Q6_Vsf_equals_Vqf32(sum), bias);
+                }
+                const HVX_Vector h01 = Q6_Vh_vpacke_VwVw(u[1], u[0]);
+                const HVX_Vector h23 = Q6_Vh_vpacke_VwVw(u[3], u[2]);
+                lo[j] = Q6_Vb_vpacke_VhVh(h23, h01);
+                hi[j] = Q6_Vb_vpacko_VhVh(h23, h01);
+            }
+            HVX_Vector out[4];
+            hmx_i8_transpose4x32(hi[0], hi[1], hi[2], hi[3], out);
+            for (int q = 0; q < 4; q++) {
+                *(HVX_Vector *) (hi_base + (size_t) (kk / 32 + q) * HTP_MM_HMX_I8_CROUTON) = out[q];
+            }
+            hmx_i8_transpose4x32(lo[0], lo[1], lo[2], lo[3], out);
+            for (int q = 0; q < 4; q++) {
+                *(HVX_Vector *) (lo_base + (size_t) (kk / 32 + q) * HTP_MM_HMX_I8_CROUTON) = out[q];
+            }
+        }
+    }
+}
+
+typedef struct {
+    const __fp16 * wf16;      // [n_cols/32][kt][1024] fp16 weight tiles, w(k,c) at 64*(k/2) + 2*c + k%2
+    int8_t *       w8;        // [n_cols/64][kt][2048]
+    float *        col_scale;
+    uint32_t *     tbl;       // [n_cols/32][2 passes][4 planes][64 words]
+    int            n_cols;
+    int            k;
+} hmx_i8_weight_state_t;
+
+// One task per 32-column tile. An fp16 tile vector holds K rows 2j, 2j+1 for 32 columns (halfword 2*c + k%2);
+// two of them (K quad) interleaved by words and packed to bytes give the int8 weight vector of that K quad
+// (byte 4*c + k%4). vrmpy against ones sums each column's four bytes for the zero-point bias.
+static void hmx_i8_quantize_weight_worker(unsigned int n, unsigned int i, void * data) {
+    const hmx_i8_weight_state_t * st = (const hmx_i8_weight_state_t *) data;
+    const int        kt   = st->k / 32;
+    const HVX_Vector ones = Q6_V_vsplat_R(0x01010101);
+    for (int ct = (int) i; ct < st->n_cols / 32; ct += (int) n) {
+        const HVX_Vector * tiles = (const HVX_Vector *) (st->wf16 + (size_t) ct * kt * 1024);
+        HVX_Vector vmax = Q6_V_vzero();
+        for (int v = 0; v < kt * 16; v++) {
+            vmax = Q6_Vhf_vmax_VhfVhf(vmax, hvx_vec_abs_f16(tiles[v]));
+        }
+        __fp16 colmax[64] __attribute__((aligned(VLEN)));
+        __fp16 inv_hf[64] __attribute__((aligned(VLEN)));
+        *(HVX_Vector *) colmax = vmax;
+        for (int c = 0; c < 32; c++) {
+            const float amax = fmaxf((float) colmax[2 * c], (float) colmax[2 * c + 1]);
+            const float inv  = amax > 0.0f ? 127.0f / amax : 0.0f;
+            st->col_scale[ct * 32 + c] = amax / 127.0f;
+            inv_hf[2 * c] = inv_hf[2 * c + 1] = (__fp16) inv;
+        }
+        const HVX_Vector vinv = *(const HVX_Vector *) inv_hf;
+        int8_t * dst = st->w8 + (size_t) (ct / 2) * kt * HTP_MM_HMX_I8_CROUTON + 1024 * (ct % 2);
+        HVX_Vector vsum = Q6_V_vzero();
+        for (int kb = 0; kb < kt; kb++) {
+            for (int q = 0; q < 8; q++) {
+                const HVX_Vector a  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(tiles[kb * 16 + 2 * q], vinv));
+                const HVX_Vector b  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(tiles[kb * 16 + 2 * q + 1], vinv));
+                const HVX_VectorPair ab = Q6_W_vshuff_VVR(hvx_vec_i16_from_hf_rnd_sat(b), hvx_vec_i16_from_hf_rnd_sat(a), -4);
+                const HVX_Vector w = Q6_Vb_vpack_VhVh_sat(Q6_V_hi_W(ab), Q6_V_lo_W(ab));
+                *(HVX_Vector *) (dst + (size_t) kb * HTP_MM_HMX_I8_CROUTON + 128 * q) = w;
+                vsum = Q6_Vw_vrmpyacc_VwVbVb(vsum, w, ones);
+            }
+        }
+        int32_t sumw[32] __attribute__((aligned(VLEN)));
+        *(HVX_Vector *) sumw = vsum;
+        for (int c = 0; c < 32; c++) {
+            hmx_i8_write_column_table(st->tbl + (size_t) (ct / 2) * 2 * 2 * 4 * 64, (ct % 2) * 32 + c, sumw[c]);
+        }
+    }
+}
+
+typedef struct {
+    const uint8_t * act;
+    size_t          plane_bytes;
+    const uint8_t * w8;
+    const uint8_t * tbl;
+    uint8_t *       planes;   // [n_mb][n_groups][2 passes][2 halves][4 planes][2048]
+    uint32_t        n_mb;
+    uint32_t        n_groups;
+    uint32_t        kt;
+} hmx_i8_job_t;
+
+static void hmx_i8_matmul_worker_fn(void * data) {
+    const hmx_i8_job_t * job = (const hmx_i8_job_t *) data;
+    const size_t kt = job->kt;
+    for (uint32_t mb = 0; mb < job->n_mb; mb++) {
+        for (uint32_t g = 0; g < job->n_groups; g++) {
+            const uint8_t * w = job->w8 + (size_t) g * kt * HTP_MM_HMX_I8_CROUTON;
+            for (uint32_t pass = 0; pass < 2; pass++) {
+                const uint8_t * a = job->act + pass * job->plane_bytes + (size_t) mb * kt * HTP_MM_HMX_I8_CROUTON;
+                for (size_t kb = 0; kb < kt; kb++) {
+                    hmx_i8_mpy(a + kb * HTP_MM_HMX_I8_CROUTON, w + kb * HTP_MM_HMX_I8_CROUTON);
+                }
+                hmx_i8_store_acc(job->planes + ((((size_t) mb * job->n_groups + g) * 2 + pass) * 2) * 4 * HTP_MM_HMX_I8_CROUTON,
+                                 job->tbl + (size_t) g * 2 * 2 * 4 * HTP_MM_HMX_I8_TABLE, pass);
+            }
+        }
+    }
+}
+
+typedef struct {
+    const uint8_t * planes;
+    const float *   row_scale;
+    const float *   col_scale;
+    float *         dst;
+    int             dst_stride;
+    int             n_rows;
+    int             n_cols;
+    int             n_groups;
+    bool            accumulate;   // add to dst (K slices after the first)
+} hmx_i8_output_state_t;
+
+static void hmx_i8_output_worker(unsigned int n, unsigned int i, void * data) {
+    const hmx_i8_output_state_t * st = (const hmx_i8_output_state_t *) data;
+    const HVX_Vector k256 = hvx_vec_splat_f32(256.0f);
+    for (int r0 = 4 * (int) i; r0 < st->n_rows; r0 += 4 * (int) n) {
+        const int mb = r0 / HTP_MM_HMX_I8_ROWS, s0 = r0 % HTP_MM_HMX_I8_ROWS;
+        for (int c0 = 0; c0 < st->n_cols; c0 += 32) {
+            const int g = c0 / HTP_MM_HMX_I8_COLS, h = (c0 % HTP_MM_HMX_I8_COLS) / 32;
+            const uint8_t * tile = st->planes + ((((size_t) mb * st->n_groups + g) * 2) * 2 * 4) * HTP_MM_HMX_I8_CROUTON +
+                                   32 * s0;
+            HVX_Vector acc_hi[4], acc_lo[4];
+            hmx_i8_planes_to_acc(tile + (size_t) (h * 4) * HTP_MM_HMX_I8_CROUTON, acc_hi);
+            hmx_i8_planes_to_acc(tile + (size_t) ((2 + h) * 4) * HTP_MM_HMX_I8_CROUTON, acc_lo);
+            const HVX_Vector cs = *(const HVX_UVector *) (st->col_scale + c0);
+            const int n_valid = hex_smin(32, st->n_cols - c0);
+            for (int j = 0; j < 4 && r0 + j < st->n_rows; j++) {
+                const HVX_Vector rc  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(cs, hvx_vec_splat_f32(st->row_scale[r0 + j])));
+                const HVX_Vector sum = Q6_Vqf32_vadd_Vqf32Vsf(
+                    Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(acc_hi[j]), k256), Q6_Vsf_equals_Vw(acc_lo[j]));
+                HVX_Vector out = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(sum), rc));
+                float * d = st->dst + (size_t) (r0 + j) * st->dst_stride + c0;
+                if (st->accumulate) {
+                    out = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(out, *(const HVX_UVector *) d));
+                }
+                hvx_vec_store_u(d, n_valid * sizeof(float), out);
+            }
+        }
+    }
+}
+
+static int hmx_mm_2d_i8_f32(struct htp_context * ctx, float * restrict dst, const float * activation,
+                            const uint8_t * weight, int m, int k, int n, int k_valid, int act_stride,
+                            int weight_stride, int weight_type, int dst_stride, int dst_cols, int m_chunk,
+                            int n_chunk, int k_chunk, int n_threads, int tile_size, int aligned_tile_size) {
+    if (k % 128 != 0 || k_valid != k || n % HTP_MM_HMX_I8_COLS != 0 || n_chunk != HTP_MM_HMX_I8_COLS ||
+        m_chunk % HTP_MM_HMX_I8_ROWS != 0 || m_chunk <= 0 || k_chunk % 128 != 0 || k_chunk <= 0) {
+        return -1;
+    }
+
+    worker_callback_t dequant_worker_fn = NULL;
+    switch (weight_type) {
+        case HTP_TYPE_Q4_0:   dequant_worker_fn = dequantize_tiled_worker_loop_q4_0; break;
+        case HTP_TYPE_IQ4_NL: dequant_worker_fn = dequantize_tiled_worker_loop_iq4_nl; break;
+        case HTP_TYPE_Q4_1:   dequant_worker_fn = dequantize_tiled_worker_loop_q4_1; break;
+        case HTP_TYPE_MXFP4:  dequant_worker_fn = dequantize_tiled_worker_loop_mxfp4; break;
+        case HTP_TYPE_Q8_0:   dequant_worker_fn = dequantize_tiled_worker_loop_q8_0; break;
+        default:
+            return -1;
+    }
+
+    struct htp_mm_hmx_i8_layout L;
+    htp_mm_hmx_i8_layout_build(&L, k_chunk, m_chunk, n_chunk, aligned_tile_size);
+    if (L.total_bytes > ctx->vtcm_size) {
+        FARF(ERROR, "hmx-mm-i8: VTCM overflow: used %zu budget %zu, m %d k %d n %d mc %d kc %d", L.total_bytes,
+             (size_t) ctx->vtcm_size, m, k, n, m_chunk, k_chunk);
+        return -1;
+    }
+
+    uint8_t * const base   = (uint8_t *) ctx->vtcm_base;
+    uint8_t *       act    = base + L.off_act;
+    float *         rscale = (float *) (base + L.off_act_scale);
+    uint8_t *       wraw   = base + L.off_wraw;
+    __fp16 *        wf16   = (__fp16 *) (base + L.off_wf16);
+    int8_t *        w8     = (int8_t *) (base + L.off_w8);
+    float *         cscale = (float *) (base + L.off_wscale);
+    uint32_t *      tbl    = (uint32_t *) (base + L.off_tbl);
+    uint8_t *       planes = base + L.off_planes;
+
+    FARF(HIGH, "hmx-mm-i8: m %d k %d n %d wtype %d mc %d kc %d vtcm %zu/%zu", m, k, n, weight_type, m_chunk, k_chunk,
+         L.total_bytes, (size_t) ctx->vtcm_size);
+
+    for (int mr = 0; mr < m; mr += m_chunk) {
+        const int n_rows = hex_smin(m - mr, m_chunk);
+        const int m_pad  = (int) htp_mm_round_up(n_rows, HTP_MM_HMX_I8_ROWS);
+
+        for (int k0 = 0; k0 < k; k0 += k_chunk) {
+            const int kc      = hex_smin(k - k0, k_chunk);
+            const int kct     = kc / 32;
+            const int kb0     = k0 / 32;
+            const size_t row_stride = htp_mm_get_tiled_row_stride(weight_type, kc);
+            const struct fastdiv_values kct_div = init_fastdiv_values(kct);
+            const size_t plane_bytes = (size_t) (m_pad / HTP_MM_HMX_I8_ROWS) * kct * HTP_MM_HMX_I8_CROUTON;
+
+            hmx_i8_act_state_t act_state = {
+                .src = activation + (size_t) mr * act_stride + k0, .act = act, .row_scale = rscale,
+                .plane_bytes = plane_bytes, .act_stride = act_stride, .n_rows = n_rows, .m_pad = m_pad, .k = kc,
+            };
+            worker_pool_run_func(ctx->worker_pool, hmx_i8_quantize_act_worker, &act_state, n_threads);
+
+            for (int nc = 0; nc < n; nc += n_chunk) {
+                const int n_cols = hex_smin(n - nc, n_chunk);
+
+                // Column tile ct holds its kt tiles contiguously; take tiles [kb0, kb0 + kct) of each.
+                for (int ct = 0; ct < n_cols / 32; ct++) {
+                    const uint8_t * src = weight + (size_t) (nc + 32 * ct) * weight_stride + (size_t) kb0 * tile_size;
+                    dma_queue_push(ctx->dma[0], dma_make_ptr(wraw + (size_t) ct * kct * aligned_tile_size, src),
+                                   aligned_tile_size, tile_size, tile_size, kct);
+                }
+                for (int ct = 0; ct < n_cols / 32; ct++) {
+                    dma_queue_pop(ctx->dma[0]);
+                }
+                dequantize_tiled_weight_chunk_to_fp16_tiles(ctx, wf16, wraw, n_cols, kc, row_stride, weight_type,
+                                                           kct, kct_div, dequant_worker_fn, n_threads);
+
+                hmx_i8_weight_state_t w_state = {
+                    .wf16 = wf16, .w8 = w8, .col_scale = cscale, .tbl = tbl, .n_cols = n_cols, .k = kc,
+                };
+                worker_pool_run_func(ctx->worker_pool, hmx_i8_quantize_weight_worker, &w_state, n_threads);
+
+                hmx_i8_job_t job = {
+                    .act = act, .plane_bytes = plane_bytes, .w8 = (const uint8_t *) w8,
+                    .tbl = (const uint8_t *) tbl, .planes = planes, .n_mb = (uint32_t) (m_pad / HTP_MM_HMX_I8_ROWS),
+                    .n_groups = (uint32_t) (n_cols / HTP_MM_HMX_I8_COLS), .kt = (uint32_t) kct,
+                };
+                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_i8_matmul_worker_fn, &job));
+                hmx_queue_pop(ctx->hmx_queue);
+
+                hmx_i8_output_state_t out_state = {
+                    .planes = planes, .row_scale = rscale, .col_scale = cscale,
+                    .dst = dst + (size_t) mr * dst_stride + nc, .dst_stride = dst_stride, .n_rows = n_rows,
+                    .n_cols = hex_smin(n_cols, dst_cols - nc), .n_groups = n_cols / HTP_MM_HMX_I8_COLS,
+                    .accumulate = k0 > 0,
+                };
+                worker_pool_run_func(ctx->worker_pool, hmx_i8_output_worker, &out_state, n_threads);
+            }
+        }
+    }
+    return 0;
+}
+
 static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
     struct htp_context * ctx = octx->ctx;
     struct htp_thread_trace * tr = &ctx->trace[0];
@@ -3690,7 +3999,8 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
         k = hex_align_up(k, HTP_MM_HMX_TILE_N_COLS);
         n = hex_align_up(n, HTP_MM_HMX_TILE_N_COLS);
     }
-    const int m_total    = (kparams->kernel_type == HTP_MM_KERNEL_HMX_2D && (src0->ne[2] * src0->ne[3] == 1))
+    const int m_total    = ((kparams->kernel_type == HTP_MM_KERNEL_HMX_2D || kparams->kernel_type == HTP_MM_KERNEL_HMX_I8) &&
+                            (src0->ne[2] * src0->ne[3] == 1))
         ? (int)(src1->ne[1] * src1->ne[2] * src1->ne[3])
         : (int)src1->ne[1];
     const int act_stride = (int)(src1->nb[1] / sizeof(float));
@@ -3734,7 +4044,15 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
 
     int ret = -1;
     const int n_threads = kparams->n_threads;
-    if (kparams->kernel_type == HTP_MM_KERNEL_HMX_F16_BATCHED) {
+    if (kparams->kernel_type == HTP_MM_KERNEL_HMX_I8) {
+        if (src2) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        ret = hmx_mm_2d_i8_f32(octx->ctx, dst_ptr, act_ptr, (const uint8_t *) src0->data, m_rows, k, n, k_valid,
+                               act_stride, (int) src0->nb[1], (int) src0->type, dst_stride, (int) dst->ne[0],
+                               kparams->m_chunk, kparams->n_chunk, kparams->n_prefetch, n_threads,
+                               kparams->tile_size, kparams->aligned_tile_size);
+    } else if (kparams->kernel_type == HTP_MM_KERNEL_HMX_F16_BATCHED) {
         hmx_mm_f16_f32_batched_params_t batch_params = {
             .dst             = dst_ptr,
             .src2            = src2_ptr,

@@ -56,6 +56,7 @@ enum htp_mm_kernel_type {
     // HMX paths
     HTP_MM_KERNEL_HMX_2D,
     HTP_MM_KERNEL_HMX_F16_BATCHED,
+    HTP_MM_KERNEL_HMX_I8,             // integer HMX: per-channel int8 weights x 16-bit activations (hi/lo byte passes)
 
     // HVX floating-point paths
     HTP_MM_KERNEL_HVX_F16_F16_VTCM,
@@ -86,7 +87,7 @@ struct htp_mm_kernel_params {
     int32_t  n_threads;          // Number of threads to spawn
     int32_t  n_act_threads;      // Number of threads for activation preparation
     int32_t  n_hmx;              // 1 = use HMX, 0 = use HVX
-    int32_t  n_prefetch;         // Prefetch lookahead buffers/rows in VTCM
+    int32_t  n_prefetch;         // Prefetch lookahead buffers/rows in VTCM (HTP_MM_KERNEL_HMX_I8: K slice length)
     int32_t  tile_size;          // Weight tile size
     int32_t  aligned_tile_size;  // Aligned weight tile size (padded to 128)
     int32_t  src1_row_size;      // Row size for quantized activation
@@ -363,6 +364,76 @@ struct htp_mm_hvx_vtcm_layout {
 
     size_t total_bytes;
 };
+
+// Integer HMX matmul (HTP_MM_KERNEL_HMX_I8): for HMX units whose fp16 mode is unusable.
+// Activations are quantized per row to 16 bits and split into hi/lo uint8 croutons (64 rows x 32 K, dense ":cm"
+// layout), weights are dequantized per column chunk and requantized to per-output-channel int8 (":deep" blocks of
+// 64 columns), and the exact int32 accumulator of each pass is read back as four byte planes.
+#define HTP_MM_HMX_I8_ROWS       64    // rows per activation crouton
+#define HTP_MM_HMX_I8_COLS       64    // output columns per :deep weight block
+#define HTP_MM_HMX_I8_CROUTON    2048
+#define HTP_MM_HMX_I8_TABLE      256   // one 64-bit column table (bias = mxmem2)
+#define HTP_MM_HMX_I8_MAX_MCHUNK 512
+
+struct htp_mm_hmx_i8_layout {
+    size_t off_act;        // [2 planes][m_chunk/64][k/32] croutons
+    size_t act_plane_bytes;
+    size_t off_act_scale;  // m_chunk floats
+    size_t off_wraw;       // DMA'd tiled weight chunk
+    size_t off_wf16;       // dequantized fp16 weight tiles
+    size_t off_w8;         // [n_chunk/64][k/32] int8 :deep blocks
+    size_t off_wscale;     // n_chunk floats
+    size_t off_tbl;        // [n_chunk/32][2 passes][4 planes] tables
+    size_t off_planes;     // [m_chunk/64][n_chunk/64][2 passes][2 halves][4 planes] byte-plane tiles
+    size_t total_bytes;
+};
+
+static inline void htp_mm_hmx_i8_layout_build(struct htp_mm_hmx_i8_layout * L, uint32_t k, uint32_t m_chunk,
+                                              uint32_t n_chunk, uint32_t aligned_tile_size) {
+    const size_t kt  = k / 32;
+    const size_t mbs = m_chunk / HTP_MM_HMX_I8_ROWS;
+    const size_t gs  = n_chunk / HTP_MM_HMX_I8_COLS;
+    size_t off = 0;
+    L->act_plane_bytes = mbs * kt * HTP_MM_HMX_I8_CROUTON;
+    L->off_act       = off; off += 2 * L->act_plane_bytes;
+    L->off_act_scale = off; off += htp_mm_round_up(m_chunk * sizeof(float), HTP_MM_HMX_I8_CROUTON);
+    L->off_wraw      = off; off += htp_mm_round_up((n_chunk / 32) * kt * aligned_tile_size, HTP_MM_HMX_I8_CROUTON);
+    L->off_wf16      = off; off += (size_t) n_chunk * k * 2;
+    L->off_w8        = off; off += gs * kt * HTP_MM_HMX_I8_CROUTON;
+    L->off_wscale    = off; off += htp_mm_round_up(n_chunk * sizeof(float), HTP_MM_HMX_I8_CROUTON);
+    L->off_tbl       = off; off += htp_mm_round_up((n_chunk / 32) * 2 * 4 * HTP_MM_HMX_I8_TABLE, HTP_MM_HMX_I8_CROUTON);
+    L->off_planes    = off; off += mbs * gs * 2 * 2 * 4 * HTP_MM_HMX_I8_CROUTON;
+    L->total_bytes   = off;
+}
+
+// K is processed in slices (multiples of 128), each an exact int32 GEMM with its own row and column scales whose
+// float results accumulate in dst. Picks the largest row chunk (multiple of 64, at most what m needs), then the
+// fewest equal K slices that fit the budget with it.
+static inline bool htp_mm_hmx_i8_solve(uint32_t m, uint32_t k, uint32_t aligned_tile_size, size_t vtcm_budget,
+                                       uint32_t * m_chunk, uint32_t * n_chunk, uint32_t * k_chunk, size_t * vtcm_size) {
+    struct htp_mm_hmx_i8_layout L;
+    uint32_t mc = (uint32_t) htp_mm_round_up(m, HTP_MM_HMX_I8_ROWS);
+    if (mc > HTP_MM_HMX_I8_MAX_MCHUNK) {
+        mc = HTP_MM_HMX_I8_MAX_MCHUNK;
+    }
+    for (; mc >= HTP_MM_HMX_I8_ROWS; mc -= HTP_MM_HMX_I8_ROWS) {
+        for (uint32_t n_slices = 1; n_slices <= k / 128; n_slices++) {
+            const uint32_t kc = (uint32_t) htp_mm_round_up((k + n_slices - 1) / n_slices, 128);
+            htp_mm_hmx_i8_layout_build(&L, kc, mc, HTP_MM_HMX_I8_COLS, aligned_tile_size);
+            if (L.total_bytes <= vtcm_budget) {
+                *m_chunk   = mc;
+                *n_chunk   = HTP_MM_HMX_I8_COLS;
+                *k_chunk   = kc;
+                *vtcm_size = L.total_bytes;
+                return true;
+            }
+            if (kc == 128) {
+                break;
+            }
+        }
+    }
+    return false;
+}
 
 static inline void htp_mm_hmx_vtcm_layout_build(
     struct htp_mm_hmx_vtcm_layout * L,
