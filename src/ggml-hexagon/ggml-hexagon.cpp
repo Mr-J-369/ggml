@@ -259,7 +259,8 @@ enum ggml_hexagon_tensor_flags {
 static inline bool ggml_hexagon_is_repack_type(enum ggml_type type) {
     return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 ||
            type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL ||
-           type == GGML_TYPE_MXFP4 || type == GGML_TYPE_F8_E4M3;
+           type == GGML_TYPE_MXFP4 || type == GGML_TYPE_F8_E4M3 ||
+           type == GGML_TYPE_Q2_K;
 }
 
 static inline bool ggml_hexagon_is_hmx_weight_type(enum ggml_type type) {
@@ -1407,6 +1408,98 @@ static void repack_tiled_f8_e4m3(void * data, const ggml_tensor * t, size_t offs
     GGML_UNUSED(ne2);
 }
 
+// Q2_K tiles (HTP_MM_WEIGHT_TILE_SIZE_Q2_K): bytes 0..255 hold the 2-bit quants, element k of row r at byte
+// (k / 16) * 128 + r * 4 + k % 4, bits 2 * ((k / 4) % 4); bytes 256..319 the ggml scale/min byte of
+// sub-block s (k / 16) at s * 32 + r; bytes 320..335 the fp16 d (tiles 0..3 of a super-block) or
+// -dmin (tiles 4..7) of rows 8 * (tile % 4) .. +7.
+static inline uint8_t q2_k_get_quant(const block_q2_K * b, int e) {
+    return (b->qs[(e / 128) * 32 + e % 32] >> (2 * ((e % 128) / 32))) & 3;
+}
+
+static void repack_q2_k_tiled(ggml_tensor * t, const void * data, size_t size) {
+    GGML_ASSERT(size == ggml_nbytes(t));
+    GGML_ASSERT(t->ne[0] % QK_K == 0);
+
+    const block_q2_K * src = (const block_q2_K *) data;
+    const int64_t ne0 = t->ne[0];
+    const int64_t ne1 = t->ne[1];
+    const int n_k_tiles   = ne0 / 32;
+    const int n_col_tiles = hex_round_up(ne1, 32) / 32;
+    const int64_t sb_per_row = ne0 / QK_K;
+    const size_t matrix_size = (size_t) n_col_tiles * n_k_tiles * HTP_MM_WEIGHT_TILE_SIZE_Q2_K;
+
+    for (int64_t slice = 0; slice < t->ne[2] * t->ne[3]; ++slice) {
+        uint8_t * matrix = (uint8_t *) t->data + slice * matrix_size;
+        memset(matrix, 0, matrix_size);
+        for (int64_t r = 0; r < ne1; ++r) {
+            const int ct  = r / 32;
+            const int row = r % 32;
+            const block_q2_K * src_row = src + (slice * ne1 + r) * sb_per_row;
+            for (int kt = 0; kt < n_k_tiles; ++kt) {
+                const block_q2_K * b = &src_row[kt / 8];
+                const int kt_local = kt % 8;
+                uint8_t * tile = matrix + ((size_t) ct * n_k_tiles + kt) * HTP_MM_WEIGHT_TILE_SIZE_Q2_K;
+                for (int lk = 0; lk < 32; ++lk) {
+                    const int g = lk / 4;
+                    tile[(g / 4) * 128 + row * 4 + lk % 4] |=
+                        (uint8_t) (q2_k_get_quant(b, kt_local * 32 + lk) << ((g % 4) * 2));
+                }
+                tile[256 + row]      = b->scales[kt_local * 2 + 0];
+                tile[256 + 32 + row] = b->scales[kt_local * 2 + 1];
+                if (row / 8 == kt_local % 4) {
+                    ggml_half * dd = (ggml_half *) (tile + 320);
+                    dd[row % 8] = kt_local < 4 ? b->d : (ggml_half) (b->dmin ^ 0x8000);
+                }
+            }
+        }
+    }
+}
+
+static void repack_tiled_q2_k(void * data, const ggml_tensor * t, size_t offset, size_t size) {
+    const int64_t ne0 = t->ne[0];
+    const int64_t ne1 = t->ne[1];
+    const int n_k_tiles   = ne0 / 32;
+    const int n_col_tiles = hex_round_up(ne1, 32) / 32;
+    const int64_t sb_per_row    = ne0 / QK_K;
+    const size_t matrix_size    = (size_t) n_col_tiles * n_k_tiles * HTP_MM_WEIGHT_TILE_SIZE_Q2_K;
+    const size_t row_size_bytes = ggml_row_size(t->type, ne0);
+    GGML_ASSERT(offset % row_size_bytes == 0 && size % row_size_bytes == 0);
+
+    block_q2_K * dst = (block_q2_K *) data;
+    const int64_t first_row = offset / row_size_bytes;
+    const int64_t n_rows    = size / row_size_bytes;
+    for (int64_t i = 0; i < n_rows; ++i) {
+        const int64_t slice = (first_row + i) / ne1;
+        const int64_t r     = (first_row + i) % ne1;
+        const int ct  = r / 32;
+        const int row = r % 32;
+        const uint8_t * matrix = (const uint8_t *) t->data + slice * matrix_size;
+        for (int64_t sb = 0; sb < sb_per_row; ++sb) {
+            block_q2_K * b = &dst[i * sb_per_row + sb];
+            memset(b, 0, sizeof(*b));
+            for (int kt_local = 0; kt_local < 8; ++kt_local) {
+                const uint8_t * tile = matrix + ((size_t) ct * n_k_tiles + sb * 8 + kt_local) * HTP_MM_WEIGHT_TILE_SIZE_Q2_K;
+                for (int lk = 0; lk < 32; ++lk) {
+                    const int e = kt_local * 32 + lk;
+                    const int g = lk / 4;
+                    const uint8_t q = (tile[(g / 4) * 128 + row * 4 + lk % 4] >> ((g % 4) * 2)) & 3;
+                    b->qs[(e / 128) * 32 + e % 32] |= (uint8_t) (q << (2 * ((e % 128) / 32)));
+                }
+                b->scales[kt_local * 2 + 0] = tile[256 + row];
+                b->scales[kt_local * 2 + 1] = tile[256 + 32 + row];
+                if (row / 8 == kt_local % 4) {
+                    const ggml_half * dd = (const ggml_half *) (tile + 320);
+                    if (kt_local < 4) {
+                        b->d = dd[row % 8];
+                    } else {
+                        b->dmin = (ggml_half) (dd[row % 8] ^ 0x8000);
+                    }
+                }
+            }
+        }
+    }
+}
+
 static bool ggml_hexagon_is_conv2d_hmx_weight(const ggml_tensor * tensor) {
     const int64_t kw = tensor->ne[0];
     const int64_t kh = tensor->ne[1];
@@ -1528,6 +1621,10 @@ static void repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t 
 
         case GGML_TYPE_F8_E4M3:
             repack_f8_e4m3_tiled(tensor, data, size);
+            break;
+
+        case GGML_TYPE_Q2_K:
+            repack_q2_k_tiled(tensor, data, size);
             break;
 
         default:
@@ -1680,6 +1777,10 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
             repack_tiled_f8_e4m3(data, tensor, offset, size);
             break;
 
+        case GGML_TYPE_Q2_K:
+            repack_tiled_q2_k(data, tensor, offset, size);
+            break;
+
         default:
             memcpy(data, (const char *) tensor->data + offset, size);
             break;
@@ -1795,6 +1896,10 @@ static void ggml_backend_hexagon_buffer_get_tensor_2d(ggml_backend_buffer_t buff
 
         case GGML_TYPE_MXFP4:
             repack_tiled_mxfp4(temp_buf.data(), tensor, offset, temp_size);
+            break;
+
+        case GGML_TYPE_Q2_K:
+            repack_tiled_q2_k(temp_buf.data(), tensor, offset, temp_size);
             break;
 
         default:
@@ -4641,7 +4746,7 @@ static bool ggml_hexagon_precompute_hmx_i8_mm_params(
     struct htp_mm_kernel_params * kparams
 ) {
     if (is_matmul_id || is_batched || src1->type != GGML_TYPE_F32 || !ggml_hexagon_is_repack_type(src0->type) ||
-        src0->type == GGML_TYPE_F8_E4M3) {
+        src0->type == GGML_TYPE_F8_E4M3 || src0->type == GGML_TYPE_Q2_K) {
         return false;
     }
     const int ne00 = src0->ne[0];
@@ -5125,6 +5230,15 @@ static bool ggml_hexagon_supported_mul_mat(const struct ggml_hexagon_session * s
             }
             break;
 
+        case GGML_TYPE_Q2_K:
+            if (src0->ne[0] % QK_K || (!is_flattenable && (src1->ne[2] != 1 || src1->ne[3] != 1))) {
+                return false;
+            }
+            if (!src0->buffer) {
+                sess->needs_repack.insert(src0);
+            }
+            break;
+
         case GGML_TYPE_BF16:
         case GGML_TYPE_F16:
             if (src0->nb[1] < src0->nb[0]) {
@@ -5154,6 +5268,10 @@ static bool ggml_hexagon_supported_mul_mat(const struct ggml_hexagon_session * s
     struct htp_mm_kernel_params kparams;
     ggml_hexagon_precompute_matmul_params(sess, src0, src1, dst, &kparams);
     if (src0->type == GGML_TYPE_F8_E4M3 && kparams.n_hmx == 0) {
+        return false;
+    }
+    // Q2_K only has the fp16 HMX dequant kernel.
+    if (src0->type == GGML_TYPE_Q2_K && kparams.kernel_type != HTP_MM_KERNEL_HMX_2D) {
         return false;
     }
     if ((size_t)kparams.vtcm_size > sess->vtcm_size) {
@@ -6370,7 +6488,7 @@ static bool is_supported_mul_mat_nx_kernel(const ggml_tensor * src0, const struc
         return kparams->kernel_type == HTP_MM_KERNEL_HMX_2D;
     }
 
-    if (!ggml_hexagon_is_repack_type(src0->type)) {
+    if (!ggml_hexagon_is_repack_type(src0->type) || src0->type == GGML_TYPE_Q2_K) {
         return false;
     }
 
@@ -6401,7 +6519,7 @@ static bool is_mergeable_mul_mat(const ggml_tensor * t) {
         return ggml_hexagon_is_hmx_weight_type(ggml_hexagon_hmx_weight_storage_type(src0->type));
     }
 
-    return ggml_hexagon_is_repack_type(src0->type);
+    return ggml_hexagon_is_repack_type(src0->type) && src0->type != GGML_TYPE_Q2_K;
 }
 
 static bool is_mergeable_mul_mat_pair(const ggml_tensor * n1, const ggml_tensor * n2) {
@@ -7981,6 +8099,8 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     static_assert((unsigned int) HTP_TYPE_MXFP4 == (unsigned int) GGML_TYPE_MXFP4,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_IQ4_NL == (unsigned int) GGML_TYPE_IQ4_NL,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_Q2_K == (unsigned int) GGML_TYPE_Q2_K,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_F8_E4M3 == (unsigned int) GGML_TYPE_F8_E4M3,
                   "please update hexagon_type to match ggml_type");

@@ -27,6 +27,9 @@ extern "C" {
 #define HTP_MM_WEIGHT_TILE_SIZE_IQ4_NL 576
 #define HTP_MM_WEIGHT_TILE_SIZE_MXFP4  544
 #define HTP_MM_WEIGHT_TILE_SIZE_F8_E4M3 1024
+// Q2_K: 32 rows x 32 k of 2-bit quants (256 B), the ggml scale/min bytes (64 B) and 8 of the
+// 32 rows' fp16 d (tiles 0..3 of a super-block) or -dmin (tiles 4..7), so 8 tiles = 32 rows x 84 B.
+#define HTP_MM_WEIGHT_TILE_SIZE_Q2_K   336
 
 // --- Weight Repacked Aligned Tile Sizes ---
 #define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_Q4_0   640
@@ -35,6 +38,7 @@ extern "C" {
 #define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_IQ4_NL 640
 #define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_MXFP4  640
 #define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_F8_E4M3 1024
+#define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_Q2_K   384
 
 // --- Activation Tiled Block Sizes (including padding) ---
 #define HTP_MM_ACT_TILE_SIZE_Q8_0      1152
@@ -212,6 +216,8 @@ static inline uint32_t htp_mm_get_weight_tile_size(int weight_type) {
             return HTP_MM_WEIGHT_TILE_SIZE_MXFP4;
         case HTP_TYPE_F8_E4M3:
             return HTP_MM_WEIGHT_TILE_SIZE_F8_E4M3;
+        case HTP_TYPE_Q2_K:
+            return HTP_MM_WEIGHT_TILE_SIZE_Q2_K;
         default:
             return 0;
     }
@@ -230,6 +236,8 @@ static inline uint32_t htp_mm_get_weight_aligned_tile_size(int weight_type) {
             return HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_MXFP4;
         case HTP_TYPE_F8_E4M3:
             return HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_F8_E4M3;
+        case HTP_TYPE_Q2_K:
+            return HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_Q2_K;
         default:
             return 0;
     }
@@ -270,6 +278,7 @@ static inline size_t htp_mm_get_tiled_row_stride(int weight_type, uint32_t k) {
         case HTP_TYPE_Q4_1:
         case HTP_TYPE_Q8_0:
         case HTP_TYPE_MXFP4:
+        case HTP_TYPE_Q2_K:
             return (size_t) nb * htp_mm_get_weight_tile_size(weight_type);
         case HTP_TYPE_F8_E4M3:
             return (size_t) k;
